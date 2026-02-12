@@ -1,3 +1,11 @@
+"""
+non_adaptive_strategy.py
+--------------------
+
+The adaptive strategy is a FutureProcessingStrategy that adaptively submits
+tasks as running tasks complete.
+"""
+
 import concurrent.futures
 
 from matensemble.strategy.process_futures_strategy_base import FutureProcessingStrategy
