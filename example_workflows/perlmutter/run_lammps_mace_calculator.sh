@@ -1,16 +1,26 @@
 #!/usr/bin/bash
 
+# The NERSC system uses Podman-hpc as their container runtime, it is quite new
+# and is still under development so in order to get things to work with flux
+# inside of a container we have to do some very hacky things as you will see
+
 #SBATCH -A nstaff
 #SBATCH -C gpu              # Specifically request the 40gb GPUs; this is purely for throughput reasons
 #SBATCH --qos debug         # Update as appropriate
-#SBATCH -t 0:30:00          # One hour runtime
+#SBATCH -t 0:30:00
 #SBATCH -N 2
 #SBATCH --ntasks-per-node=1 # 1 Flux broker per node
 #SBATCH --gpus-per-node=4   # 4 GPUs per node
 #SBATCH --gpu-bind=closest
 
-# Command I was using to test the images
-# salloc -A m5014_g -C gpu --qos=debug -t 0:30:00 -N 2 --ntasks-per-node=1 --gpus-per-node=4 --gpu-bind=closest
+# Interactive salloc command for testing
+# salloc -A <project_name> -C gpu --qos=debug -t 0:30:00 -N 2 --ntasks-per-node=1 --gpus-per-node=4 --gpu-bind=closest
+
+# ============================INPUT IMAGE AND SCRIPT==============================
+# Change IMAGE and the FLUX_CMD to what you need for your run
+IMAGE="ghcr.io/freddude2004/matensemble:perlmutter-dev"
+FLUX_CMD="python lammps_mace_calculator.py"
+# ================================================================================
 
 export NNODES=${SLURM_JOB_NUM_NODES}
 export NGPUS=4
@@ -24,10 +34,6 @@ export SLURM_CPU_BIND=cores
 export CRAY_ACCEL_TARGET=nvidia80
 export SUPPRESS_NVIDIA_HEADER=1
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-
-# name of image and input to give after 'flux start'
-IMAGE="ghcr.io/freddude2004/matensemble:perlmutter-dev"
-INPUT="matensemble_test.py"
 
 LD_PATH="/opt/basic/lib/python3.12/site-packages/nvidia/nccl/lib"
 LD_PATH="${LD_PATH}:/usr/lib64"
@@ -65,46 +71,57 @@ PODMAN_ARGS="--rm \
   -e OMP_NUM_THREADS -e OMP_PROC_BIND -e OMP_PLACES \
   -e LD_LIBRARY_PATH=/usr/local/nvidia/lib64:${LD_PATH} \
   -v $SCRATCH:$SCRATCH -w $PWD"
-
-# --- Flux configuration (update per application) --------
 GPU_RANGE="0-$((NGPUS - 1))"
-FLUX_CMD="python $INPUT"
-# ---------------------------------------------------------
-
-# This will create a script that will allow flux to see all the correct resources
-# vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv
 
 # Write container script to $SCRATCH (mounted inside the container) so it
 # can be passed as a path argument to bash — avoids stdin piping through srun/podman.
 CONTAINER_SCRIPT="${SCRATCH}/flux_container_${SLURM_JOB_ID}.sh"
+
+# This will dynamically create a flux configuration file based on the number of
+# resources that are available. The python script will create the R.json file
+# which will tell flux how many resources are available to solve the issue with
+# flux not seeing the NVIDIA GPUs. Then the shell script will create a fluxcfg
+# file which will be passed to flux on srun
 cat >"${CONTAINER_SCRIPT}" <<SCRIPT_EOF
 python3 << 'PYEOF' > /tmp/R.json
-import json, socket, os, re
+import json
+import socket
+import os
+import re
+
 def expand_nodelist(s):
     nodes = []
-    for part in re.split(r',(?![^\[]*\])', s):
-        m = re.match(r'^(.*?)\[(.+)\]$', part)
+    for part in re.split(r",(?![^\[]*\])", s):
+        m = re.match(r"^(.*?)\[(.+)\]$", part)
         if m:
             prefix, ranges = m.group(1), m.group(2)
-            for r in ranges.split(','):
-                if '-' in r:
-                    a, b = r.split('-')
-                    for i in range(int(a), int(b)+1):
+            for r in ranges.split(","):
+                if "-" in r:
+                    a, b = r.split("-")
+                    for i in range(int(a), int(b) + 1):
                         nodes.append(f"{prefix}{str(i).zfill(len(a))}")
                 else:
                     nodes.append(f"{prefix}{r}")
         else:
             nodes.append(part)
     return nodes
+
 ncores = os.cpu_count()
-nodelist_str = os.environ.get('SLURM_JOB_NODELIST', socket.gethostname())
+nodelist_str = os.environ.get("SLURM_JOB_NODELIST", socket.gethostname())
 nodes = expand_nodelist(nodelist_str)
-r_lite = [{"rank": str(i), "children": {"core": f"0-{ncores-1}", "gpu": "${GPU_RANGE}"}}
-          for i in range(len(nodes))]
-r = {"version": 1, "execution": {
-    "R_lite": r_lite,
-    "starttime": 0.0, "expiration": 0.0,
-    "nodelist": nodes}}
+r_lite = [
+    {"rank": str(i), "children": {"core": f"0-{ncores-1}", "gpu": "${GPU_RANGE}"}}
+    for i in range(len(nodes))
+]
+r = {
+    "version": 1,
+    "execution": {
+        "R_lite": r_lite,
+        "starttime": 0.0,
+        "expiration": 0.0,
+        "nodelist": nodes,
+    },
+}
 print(json.dumps(r))
 PYEOF
 
@@ -118,8 +135,8 @@ TOML
 FLUX_CONF_DIR=/tmp/fluxcfg flux start ${FLUX_CMD}
 SCRIPT_EOF
 
-# ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
+# Run the script inside of the container across the allocation
 srun -N $SLURM_NNODES -n $SLURM_NNODES --cpu-bind=none --mpi=pmi2 podman-hpc run ${PODMAN_ARGS} ${IMAGE} bash ${CONTAINER_SCRIPT}
 
-rm -f "${CONTAINER_SCRIPT}"
+# Remove the script after using it
+rm -f ${CONTAINER_SCRIPT}
