@@ -3,6 +3,11 @@ FROM docker.io/ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 WORKDIR /opt
 
+COPY .ornl-ca.pem /usr/local/share/ca-certificates/ornl-ca.crt
+
+RUN apt-get update && apt-get install --yes ca-certificates && \
+    update-ca-certificates
+
 RUN apt-get update && apt-get install --yes \
     build-essential git wget cmake mpich libmpich-dev \
     autoconf automake libtool make pkg-config libc6-dev libzmq3-dev uuid-dev \
