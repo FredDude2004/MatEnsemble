@@ -2,7 +2,13 @@
 
 # Perlmutter uses podman-hpc as its container runtime. MatEnsemble needs a
 # generated Flux resource description so Flux can see the GPU resources inside
-# the container.
+# the container. It also doesn't automatically bind environemnt variables from the
+# host to the container, so the user has to manually pass in all the paths to drivers.
+# In order to acheive this a script is written that will dynamically
+# write this flux config file. This is quite hacky but it works, under the hood
+# the matensemble CLI tool will do all of this to keep the script nice and clean
+# And equivalent script that will do the same as this one can be found ./submit.slurm
+# This is a raw version of the script if you need more control over the container
 
 #SBATCH -A nstaff
 #SBATCH -C gpu              # Specifically request the 40gb GPUs; this is purely for throughput reasons
@@ -13,14 +19,12 @@
 #SBATCH --gpus-per-node=4   # 4 GPUs per node
 #SBATCH --gpu-bind=closest
 
-# Interactive salloc command for testing
-# salloc -A <project_name> -C gpu --qos=debug -t 0:30:00 -N 2 --ntasks-per-node=1 --gpus-per-node=4 --gpu-bind=closest
-
 # ============================INPUT IMAGE AND SCRIPT==============================
 # Change IMAGE and the FLUX_CMD to what you need for your run
 IMAGE="ghcr.io/freddude2004/matensemble:perlmutter-v0.3.101"
 FLUX_CMD="python workflow.py"
 # ================================================================================
+
 
 export NNODES=${SLURM_JOB_NUM_NODES}
 export NGPUS=4
