@@ -27,7 +27,7 @@ class OutputReference:
             return f"Error: Could not open result of chore: {self.chore_id} because of the following exception: {e}"
 
     def result(self):
-        dep_result = self.workdir / "result.pickle"
+        dep_result = self.workdir.absolute() / "result.pickle"
         with dep_result.open("rb") as f:
             return pickle.load(f)
 
