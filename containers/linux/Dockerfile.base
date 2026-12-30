@@ -1,15 +1,9 @@
-# syntax=docker/dockerfile:1.7
-
-# Build Flux, Fluxion, LAMMPS, and the base Python environment here.
-# None of the compilers, headers, or source trees are copied into runtime.
 FROM ubuntu:24.04 AS build
 
 ENV DEBIAN_FRONTEND=noninteractive
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 WORKDIR /opt
 
-# ORNL CA certificate is needed for HTTPS during builds and at runtime.
-COPY .ornl-ca.pem /usr/local/share/ca-certificates/ornl-ca.crt
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && update-ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -100,40 +94,43 @@ RUN flux --version \
     && /opt/lammps/bin/lmp -h >/dev/null \
     && ! ldd /opt/lammps/bin/lmp | grep -q 'not found'
 
-# Derive the runtime Debian packages from the ELF dependencies of Flux,
-# Fluxion, the managed Python interpreter/environment, and LAMMPS.
-# This avoids carrying every *-dev package into the final image.
+# Derive runtime Debian packages from ELF dependencies.
+# Keep this step after all compilation so changing the collector does not
+# invalidate the expensive Flux/Fluxion/LAMMPS build layers above it.
 RUN set -euo pipefail; \
     find /usr/local/bin /usr/local/lib /opt/uv-python /opt/basic /opt/lammps \
         -type f \( -perm /111 -o -name '*.so' -o -name '*.so.*' \) -print0 \
         > /tmp/runtime-elf-files; \
-    while IFS= read -r -d '' file; do ldd "$file" 2>/dev/null || true; done \
-        < /tmp/runtime-elf-files \
+    while IFS= read -r -d '' file; do \
+        ldd "$file" 2>/dev/null || true; \
+    done < /tmp/runtime-elf-files \
         | awk '{ for (i=1; i<=NF; i++) if ($i ~ /^\//) { sub(/\(.*/, "", $i); print $i } }' \
         | sort -u > /tmp/runtime-libraries; \
+    : > /tmp/runtime-debs.txt; \
     while IFS= read -r lib; do \
         case "$lib" in \
             /lib/*|/lib64/*|/usr/lib/*) \
-                dpkg-query -S "$lib" 2>/dev/null \
-                    | head -n1 | cut -d: -f1 | sed 's/:.*//' || true ;; \
+                dpkg-query -S -- "$lib" 2>/dev/null \
+                    | awk -F': ' '$1 ~ /^[a-z0-9][a-z0-9+.-]*(:[a-z0-9][a-z0-9+.-]*)?$/ { sub(/:.*/, "", $1); print $1 }' \
+                    >> /tmp/runtime-debs.txt || true ;; \
         esac; \
-    done < /tmp/runtime-libraries | sort -u > /tmp/runtime-debs.txt; \
+    done < /tmp/runtime-libraries; \
+    awk '/^[a-z0-9][a-z0-9+.-]*$/' /tmp/runtime-debs.txt \
+        | sort -u > /tmp/runtime-debs.valid; \
+    mv /tmp/runtime-debs.valid /tmp/runtime-debs.txt; \
+    echo 'Runtime Debian packages:'; \
     cat /tmp/runtime-debs.txt
-
 
 # Minimal runtime image.
 FROM ubuntu:24.04 AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
 
-COPY --from=build /tmp/runtime-debs.txt /tmp/runtime-debs.txt
-
-# Packages that are needed as commands/scripts or are intentionally retained.
-# Shared-library packages discovered above are installed from runtime-debs.txt.
-RUN apt-get update \
-    && { cat /tmp/runtime-debs.txt; printf '%s\n' ca-certificates vim mpich lua5.1 lua-posix libhwloc-plugins; } \
-        | sort -u \
-        | xargs -r apt-get install -y --no-install-recommends \
-    && rm -f /tmp/runtime-debs.txt \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates vim mpich lua5.1 lua-posix libhwloc-plugins \
+    libzmq5 libuuid1 libjansson4 liblz4-1 libarchive13t64 \
+    libhwloc15 libsqlite3-0 libedit2 libyaml-cpp0.8 \
+    libboost-graph1.83.0 \
+    libgomp1 libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy only installed software, not the source trees or build directories.
@@ -154,11 +151,9 @@ ENV HOME=/home/matensemble \
 
 ARG APP_UID=1000
 ARG APP_GID=1000
-RUN groupadd --gid "${APP_GID}" matensemble \
-    && useradd --uid "${APP_UID}" --gid "${APP_GID}" \
-        --create-home --shell /bin/bash matensemble \
-    && mkdir -p /workspace \
-    && chown -R matensemble:matensemble /home/matensemble /workspace
+
+RUN mkdir -p /home/matensemble /workspace \
+    && chown -R "${APP_UID}:${APP_GID}" /home/matensemble /workspace
 
 # Smoke-test the copied runtime tree, not just the build-stage tree.
 RUN flux --version \
@@ -168,4 +163,4 @@ RUN flux --version \
     && ! ldd /opt/lammps/bin/lmp | grep -q 'not found'
 
 WORKDIR /workspace
-USER matensemble
+USER ${APP_UID}:${APP_GID}

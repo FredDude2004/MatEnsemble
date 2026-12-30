@@ -8,7 +8,7 @@ from pathlib import Path
 
 from abc import ABC, abstractmethod
 
-from matensemble.chore import Chore
+from matensemble.chore import Chore, ChoreSpec
 from matensemble.model import OutputReference
 
 
@@ -92,8 +92,13 @@ class FutureProcessingStrategy(ABC):
         )
         self.manager._log_progress()
 
-        if succeeded and self.manager._write_restart_freq and (
-            len(self.manager._completed_chores) % self.manager._write_restart_freq == 0
+        if (
+            succeeded
+            and self.manager._write_restart_freq
+            and (
+                len(self.manager._completed_chores) % self.manager._write_restart_freq
+                == 0
+            )
         ):
             self.manager._make_restart()
 
@@ -242,6 +247,106 @@ class UserStrategy(FutureProcessingStrategy):
                                 f"bolo_match={chore_name} | due the following Exception ->\n{e}"
                             )
 
+        if completed:
+            self.manager._submit_until_ooresources(
+                buffer_time=buffer_time,
+                dynopro=getattr(self.manager, "_dynopro", False),
+            )
+
+
+class ControllerSideStrategy(FutureProcessingStrategy):
+    """
+    Executes strategy callbacks directly inside the
+    MatEnsemble workflow controller.
+
+    Completed chores trigger the callback without
+    submitting a separate processing chore to Flux.
+    """
+
+    def __init__(
+        self,
+        manager,
+        pipeline,
+        callback,
+        bolo_list,
+        callback_name,
+    ):
+        super().__init__(manager)
+
+        self.pipeline = pipeline
+        self.callback = callback
+        self.bolo_list = set(bolo_list)
+        self.callback_name = callback_name
+
+    def process_futures(self, buffer_time: float) -> None:
+
+        if not self.manager._futures:
+            return
+
+        completed, remaining = concurrent.futures.wait(
+            self.manager._futures,
+            timeout=buffer_time,
+            return_when=concurrent.futures.FIRST_COMPLETED,
+        )
+
+        self.manager._futures = remaining
+
+        for fut in completed:
+
+            chore_id = getattr(fut, "chore_id")
+
+            # Process completion and release resources
+            succeeded, chore = self._process_future(fut)
+
+            if not succeeded:
+                continue
+
+            # Determine which chore completed
+            chore_name = chore_id.removeprefix("chore-").rsplit("-", 1)[0]
+
+            # Only execute the callback for registered chores
+            if chore_name not in self.bolo_list:
+                continue
+
+            try:
+
+                # Retrieve the completed chore's result
+                out_ref = OutputReference(
+                    chore_id,
+                    chore.workdir,
+                )
+
+                result = out_ref.result()
+
+                # Execute the strategy directly in the controller
+                chore_spec = self.callback(result)
+
+                if chore_spec is None:
+                    continue
+
+                if not isinstance(chore_spec, ChoreSpec):
+                    raise TypeError(
+                        f"Controller strategy '{self.callback_name}' "
+                        "must return a ChoreSpec or None"
+                    )
+
+                # Dynamically create the next chore
+                new_chore, new_out = self.pipeline._spawn_chore_from_spec(chore_spec)
+
+                self.pipeline._admit_spawned_chore(
+                    new_chore,
+                    new_out,
+                    self.manager,
+                )
+
+            except Exception:
+                self.manager._logger.exception(
+                    "CONTROLLER STRATEGY FAILED: %s",
+                    self.callback_name,
+                )
+                raise
+
+        # Submit newly available work
         if completed:
             self.manager._submit_until_ooresources(
                 buffer_time=buffer_time,

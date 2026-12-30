@@ -15,7 +15,11 @@ from typing import Callable, Any
 from pathlib import Path
 
 from matensemble.manager import FluxManager
-from matensemble.strategy import FutureProcessingStrategy, UserStrategy
+from matensemble.strategy import (
+    FutureProcessingStrategy,
+    UserStrategy,
+    ControllerSideStrategy,
+)
 from matensemble.chore import Chore, ChoreRegistry, ChoreSpec
 from matensemble.model import OutputReference, Resources, ChoreType
 from matensemble.utils import _collect_dep_ids
@@ -292,6 +296,7 @@ class Pipeline:
         mpi: bool = False,
         env: dict[str, str] | None = None,
         inherit_env: bool = True,
+        control_side: bool = False,
     ):
         """
         Creates a strategy, which is essentially a callback function to another chore.
@@ -334,37 +339,47 @@ class Pipeline:
         def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
             for chore in bolo_list:
                 if chore not in self._registry:
-                    raise Exception(
-                        f"Error: The chore '{chore}' was not found in the registry"
+                    raise ValueError(
+                        f"Strategy callback chore '{chore}' "
+                        "was not found in the registry"
                     )
 
             registry_key = name or str(func.__qualname__)
-            self._registry.register(
-                func,
-                name=registry_key,
-                resources=Resources(
-                    num_tasks=num_tasks,
-                    cores_per_task=cores_per_task,
-                    gpus_per_task=gpus_per_task,
-                    mpi=mpi,
-                    env=env,
-                    inherit_env=inherit_env,
-                ),
-                id_name=name or func.__name__,
-            )
 
-            self._strategy_spec = {
-                "name": registry_key,
-                "resources": Resources(
+            if control_side:
+                # Store the actual Python function.
+                # It will execute inside the workflow controller.
+                self._strategy_spec = {
+                    "name": registry_key,
+                    "bolo_list": bolo_list,
+                    "control_side": True,
+                    "callback": func,
+                }
+
+            else:
+                # Existing worker-side behavior
+                resources = Resources(
                     num_tasks=num_tasks,
                     cores_per_task=cores_per_task,
                     gpus_per_task=gpus_per_task,
                     mpi=mpi,
                     env=env,
                     inherit_env=inherit_env,
-                ),
-                "bolo_list": bolo_list,
-            }
+                )
+
+                self._registry.register(
+                    func,
+                    name=registry_key,
+                    resources=resources,
+                    id_name=name or func.__name__,
+                )
+
+                self._strategy_spec = {
+                    "name": registry_key,
+                    "resources": resources,
+                    "bolo_list": bolo_list,
+                    "control_side": False,
+                }
 
             def disabled_wrapper(*args: Any, **kwargs: Any) -> None:
                 raise RuntimeError(
@@ -945,13 +960,29 @@ class Pipeline:
             )
 
             if self._strategy_spec:
-                strat = UserStrategy(
-                    manager=manager,
-                    pipeline=self,
-                    processing_chore=self._strategy_spec["name"],
-                    processing_chore_resources=self._strategy_spec["resources"],
-                    bolo_list=self._strategy_spec["bolo_list"],
-                )
+
+                spec = self._strategy_spec
+
+                if spec["control_side"]:
+
+                    strat = ControllerSideStrategy(
+                        manager=manager,
+                        pipeline=self,
+                        callback=spec["callback"],
+                        callback_name=spec["name"],
+                        bolo_list=spec["bolo_list"],
+                    )
+
+                else:
+
+                    strat = UserStrategy(
+                        manager=manager,
+                        pipeline=self,
+                        processing_chore=spec["name"],
+                        processing_chore_resources=spec["resources"],
+                        bolo_list=spec["bolo_list"],
+                    )
+
             else:
                 strat = processing_strategy
 
