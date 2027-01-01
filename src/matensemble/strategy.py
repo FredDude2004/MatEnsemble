@@ -90,7 +90,6 @@ class FutureProcessingStrategy(ABC):
             released_cores,
             released_gpus,
         )
-        self.manager._log_progress()
 
         if (
             succeeded
